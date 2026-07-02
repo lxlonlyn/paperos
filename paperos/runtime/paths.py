@@ -17,7 +17,8 @@ class RuntimePaths:
 
     @classmethod
     def from_config(cls, cfg: PaperOSRuntimeConfig) -> "RuntimePaths":
-        root = Path(cfg.paths.root_dir).expanduser().resolve()
+        root_value = cfg.paths.output_path or cfg.paths.root_dir or "data"
+        root = Path(root_value).expanduser().resolve()
         tmp = Path(cfg.paths.tmp_dir).expanduser().resolve() if cfg.paths.tmp_dir else root / "tmp"
         object_dir = (
             Path(cfg.paths.object_dir).expanduser().resolve()
@@ -50,4 +51,3 @@ class RuntimePaths:
             self.database_path.parent,
         ]:
             path.mkdir(parents=True, exist_ok=True)
-

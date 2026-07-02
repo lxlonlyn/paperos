@@ -4,23 +4,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import logger
-
+from .adapters.astrbot import AstrBotEmbeddingProvider, AstrBotLLMProvider
 from .config import PaperOSConfig
-from .rag.indexing import RagIndexService
-from .rag.models import RagFilters
-from .rag.presenter import RagPresenter
-from .rag.service import RagService
-from .search.models import PaperSearchResult
-from .search.presenter import PaperSearchPresenter
-from .search.service import PaperSearchService
+from .core.logging import get_logger
+from .runtime import PaperOSRuntime, PaperOSRuntimeConfig, ProviderRegistry
 from .storage.diagnostics import StorageDiagnostics
-from .storage.factory import PaperOSStorageContext, create_storage_context
-from .storage.paths import PaperOSPaths
 from .storage.presenter import StoragePresenter
-from .workflows.paper_discovery import PaperDiscoveryWorkflow
-from .workflows.search_storage import SearchStorageImportSummary, SearchStorageImportWorkflow
 from .workflows.upload_probe import UploadProbeWorkflow, format_upload_probe_result
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -31,10 +23,10 @@ class PaperOSCommandResponse:
 
 
 class PaperOSApp:
-    """Application facade for PaperOS command/tool operations.
+    """AstrBot adapter facade.
 
-    This class owns service/workflow/presenter assembly. AstrBot-specific
-    command registration and result conversion stay in `main.py`.
+    Core behavior lives in PaperOSRuntime workflows. This class only translates
+    AstrBot command calls into workflow inputs and formats compact responses.
     """
 
     def __init__(
@@ -47,231 +39,183 @@ class PaperOSApp:
         self.cfg = cfg
         self.astrbot_context = astrbot_context
         self.plugin_name = plugin_name
-        self.search_service = PaperSearchService(
-            cfg=cfg,
-            astrbot_context=astrbot_context,
-            acquisition_tmp_dir=self._acquisition_tmp_dir(),
-        )
-        self.search_presenter = PaperSearchPresenter(cfg)
-        self.rag_presenter = RagPresenter()
+        self.runtime: PaperOSRuntime | None = None
         self.storage_presenter = StoragePresenter()
-        self.storage: PaperOSStorageContext | None = None
 
     async def initialize(self) -> None:
-        await self._ensure_storage_context()
+        providers = ProviderRegistry()
+        default_llm = self.cfg.query_analyzer.provider_id or self.cfg.general.default_provider_id
+        if default_llm or hasattr(self.astrbot_context, "llm_generate"):
+            providers.register_llm(
+                default_llm or "astrbot",
+                AstrBotLLMProvider(self.astrbot_context, provider_id=default_llm),
+                default=True,
+            )
+        await self._register_astrbot_embeddings(providers)
+        runtime_cfg = self._runtime_config_from_legacy()
+        self.runtime = await PaperOSRuntime.from_config_dict(
+            runtime_cfg.raw,
+            providers=providers,
+        )
+        logger.info("[PaperOS] runtime initialized adapter=astrbot")
 
     async def search(self, query_text: str, *, event: Any | None = None) -> PaperOSCommandResponse:
         if not query_text:
             return PaperOSCommandResponse("用法：/paperos search attention is all you need")
-
-        logger.debug("[PaperOS] command discovery query=%r", query_text)
-        discovery = await self._discover(query_text, event=event)
-        result = discovery.search_result
-        import_summary = discovery.import_summary
-        logger.debug(
-            "[PaperOS] discovery done papers=%d pdfs=%d parse_jobs=%d query=%r",
-            discovery.imported_count,
-            discovery.pdf_count,
-            len(discovery.storage_parse_job_ids),
-            query_text,
+        runtime = await self._ensure_runtime()
+        run = await runtime.workflows.start(
+            "discover_and_import",
+            {
+                "query": query_text,
+                "need_fulltext": True,
+                "process_document": True,
+                "index_targets": ["fts", "vector", "graph"],
+                "cleanup_temporary_pdf": False,
+            },
         )
-
-        text = self._format_discovery_response(discovery)
-        pdf = self._first_verified_pdf(result)
-        stored_pdf_path = self._first_imported_pdf_path(import_summary)
-        send_path = self._first_existing_path(
-            stored_pdf_path,
-            pdf.local_path if pdf is not None else None,
-        )
-        if not send_path:
-            return PaperOSCommandResponse(text)
-
-        file_name = pdf.filename if pdf is not None and pdf.filename else "paper.pdf"
-        return PaperOSCommandResponse(
-            text=text + "\n\n已取得合格 PDF，尝试发送文件：",
-            file_path=send_path,
-            file_name=file_name,
-        )
+        result = await run.wait()
+        return self._workflow_response("PaperOS Search", result)
 
     async def rag(self, query_text: str) -> PaperOSCommandResponse:
         if not query_text:
             return PaperOSCommandResponse("用法：/paperos rag attention mechanism")
-
-        storage = await self._ensure_storage_context()
-        if storage is None:
-            return PaperOSCommandResponse("PaperOS RAG\n- WARN storage config disabled")
-
-        rag = self._build_rag_service(storage)
-        pack = await rag.retrieve_evidence(query_text, filters=RagFilters(limit=8))
-        return PaperOSCommandResponse(self.rag_presenter.format_evidence_pack(pack))
+        runtime = await self._ensure_runtime()
+        result = await runtime.workflows.run(
+            "retrieve_evidence",
+            {"query": query_text, "limit": 8, "use_fts": True, "use_vector": True, "use_graph": True},
+        )
+        return self._workflow_response("PaperOS Evidence", result)
 
     async def storage_status(self) -> PaperOSCommandResponse:
-        storage = await self._ensure_storage_context()
-        if storage is None:
-            return PaperOSCommandResponse("PaperOS Storage Status\n- WARN enabled: storage config disabled")
-
-        diagnostics = self._build_storage_diagnostics(storage)
-        status = diagnostics.status(enabled=self.cfg.storage.enabled)
+        runtime = await self._ensure_runtime()
+        diagnostics = StorageDiagnostics(runtime.storage)
+        status = diagnostics.status(enabled=True)
         return PaperOSCommandResponse(self.storage_presenter.format_status(status))
 
     async def storage_info(self, query_text: str) -> PaperOSCommandResponse:
         if not query_text:
             return PaperOSCommandResponse("用法：/paperos storage info <paper_id|doi|arxiv|title>")
-
-        storage = await self._ensure_storage_context()
-        if storage is None:
-            return PaperOSCommandResponse("PaperOS Storage Info\n- WARN enabled: storage config disabled")
-
-        diagnostics = self._build_storage_diagnostics(storage)
+        runtime = await self._ensure_runtime()
+        diagnostics = StorageDiagnostics(runtime.storage)
         info = diagnostics.paper_info(query_text)
         return PaperOSCommandResponse(self.storage_presenter.format_info(info))
 
     async def upload_tmp_dir(self) -> Path | None:
-        paths = self._upload_probe_paths()
-        if paths is None:
-            return None
-        return paths.tmp_dir
+        runtime = await self._ensure_runtime()
+        return runtime.paths.tmp_dir
 
     async def upload_probe(self, pdf_path: Path) -> PaperOSCommandResponse:
-        if not self.cfg.storage.enabled:
-            return PaperOSCommandResponse(
-                "PaperOS Upload Probe\n- ERROR storage 未启用，无法读取 GROBID 配置。"
-            )
-
         workflow = UploadProbeWorkflow(storage_cfg=self.cfg.storage)
         result = await workflow.run(pdf_path)
         return PaperOSCommandResponse(format_upload_probe_result(result))
 
     def config_text(self) -> str:
-        return self.search_presenter.format_config()
+        runtime = self.runtime
+        output_path = runtime.cfg.paths.output_path if runtime is not None else self.cfg.storage.root_dir or "data"
+        return (
+            "PaperOS Config\n"
+            f"- mode: astrbot\n"
+            f"- output_path: {output_path}\n"
+            f"- storage: enabled\n"
+            f"- vector_table: {self.cfg.rag.vector_table_name}"
+        )
 
     async def search_tool(self, query: str, *, event: Any | None = None) -> str:
-        result = await self.search_service.search(
-            raw_query=query,
-            event=event,
-            need_fulltext=True,
-        )
-        return self.search_presenter.format_search_result(result, compact=True)
+        response = await self.search(query, event=event)
+        return response.text
 
     async def close(self) -> None:
-        if self.storage is not None:
-            await self.storage.aclose()
-        await self.search_service.aclose()
+        if self.runtime is not None:
+            await self.runtime.aclose()
 
-    async def _discover(self, query_text: str, *, event: Any | None = None):
-        workflow, auto_import = await self._build_discovery_workflow()
-        discovery = await workflow.discover_and_index(
-            query_text,
-            event=event,
-            need_fulltext=True,
-            auto_import=auto_import,
-            selection="selected",
-            process_document=True,
-            cleanup_temporary_pdf=False,
-            ignore_import_errors=True,
-        )
-        if discovery.import_error:
-            logger.warning(
-                "[PaperOS] discovery storage import failed query=%r: %s",
-                query_text,
-                discovery.import_error,
+    async def _ensure_runtime(self) -> PaperOSRuntime:
+        if self.runtime is None:
+            await self.initialize()
+        assert self.runtime is not None
+        return self.runtime
+
+    async def _register_astrbot_embeddings(self, providers: ProviderRegistry) -> None:
+        getter = getattr(self.astrbot_context, "get_all_embedding_providers", None)
+        if getter is None:
+            return
+        try:
+            raw = await getter()
+        except Exception:
+            return
+        items = raw.items() if isinstance(raw, dict) else enumerate(raw or [])
+        for key, provider in items:
+            provider_id = str(getattr(provider, "id", "") or getattr(provider, "name", "") or key)
+            dim = 0
+            try:
+                dim_getter = getattr(provider, "get_dim", None)
+                if dim_getter is not None:
+                    dim = int(await dim_getter())
+            except Exception:
+                dim = 0
+            providers.register_embedding(
+                provider_id,
+                AstrBotEmbeddingProvider(
+                    provider,
+                    provider_id=provider_id,
+                    model=str(getattr(provider, "name", provider_id)),
+                    dim=dim,
+                ),
+                default=not providers.default_embedding,
             )
-        return discovery
 
-    async def _build_discovery_workflow(self) -> tuple[PaperDiscoveryWorkflow, bool]:
-        storage = await self._ensure_storage_context()
-        if storage is None:
-            return PaperDiscoveryWorkflow(search_service=self.search_service), False
+    def _runtime_config_from_legacy(self) -> PaperOSRuntimeConfig:
+        raw = {
+            "output_path": self.cfg.storage.root_dir or "data",
+            "runtime": {"mode": "astrbot", "debug": self.cfg.general.debug},
+            "providers": {
+                "llm": {
+                    "default": self.cfg.general.default_provider_id,
+                    "query_analyzer": self.cfg.query_analyzer.provider_id,
+                },
+                "embedding": {
+                    "default": self.cfg.rag.embedding_provider_id,
+                    "batch_size": self.cfg.rag.embedding_batch_size,
+                },
+            },
+            "acquisition": {
+                "max_pdf_size_mb": self.cfg.search_policy.max_pdf_size_mb,
+                "download_timeout_seconds": self.cfg.search_policy.download_timeout_seconds,
+                "cleanup_verified_tmp_after_import": False,
+            },
+            "document": {
+                "grobid_base_url": self.cfg.storage.grobid_base_url,
+                "grobid_timeout_seconds": self.cfg.storage.grobid_timeout_seconds,
+            },
+            "storage": {
+                "enabled": self.cfg.storage.enabled,
+                "auto_init": self.cfg.storage.auto_init,
+                "sqlite_timeout_seconds": self.cfg.storage.sqlite_timeout_seconds,
+                "sqlite_busy_timeout_ms": self.cfg.storage.sqlite_busy_timeout_ms,
+                "sqlite_journal_mode": self.cfg.storage.sqlite_journal_mode,
+                "sqlite_synchronous": self.cfg.storage.sqlite_synchronous,
+            },
+            "indexes": {
+                "vector": {
+                    "backend": self.cfg.storage.vector_backend,
+                    "table_name": self.cfg.storage.vector_table_name,
+                },
+                "graph": {"enabled": True, "backend": "memory"},
+            },
+        }
+        return PaperOSRuntimeConfig.from_mapping(raw)
 
-        return (
-            PaperDiscoveryWorkflow(
-                search_service=self.search_service,
-                search_storage=self._build_search_storage_workflow(storage),
-                rag_index_service=self._build_rag_index_service(storage),
-            ),
-            True,
-        )
-
-    def _build_search_storage_workflow(
-        self,
-        storage: PaperOSStorageContext,
-    ) -> SearchStorageImportWorkflow:
-        return SearchStorageImportWorkflow(
-            repository=storage.repository,
-            object_store=storage.object_store,
-            storage_cfg=storage.cfg,
-        )
-
-    def _build_rag_index_service(self, storage: PaperOSStorageContext) -> RagIndexService:
-        return RagIndexService(
-            repository=storage.repository,
-            vector_index=storage.vector_index,
-            context=self.astrbot_context,
-            cfg=self.cfg.rag,
-        )
-
-    def _build_rag_service(self, storage: PaperOSStorageContext) -> RagService:
-        return RagService(
-            repository=storage.repository,
-            vector_index=storage.vector_index,
-            context=self.astrbot_context,
-            cfg=self.cfg.rag,
-        )
-
-    def _build_storage_diagnostics(self, storage: PaperOSStorageContext) -> StorageDiagnostics:
-        return StorageDiagnostics(storage)
-
-    def _format_discovery_response(self, discovery) -> str:
-        text = self.search_presenter.format_search_result(discovery.search_result)
-        if discovery.import_summary is not None:
-            text += "\n\n" + self.storage_presenter.format_import_summary(discovery.import_summary)
-        if discovery.rag_index_attempts:
-            text += "\n\n" + self.storage_presenter.format_rag_index_summary(
-                discovery.rag_index_attempts
-            )
-        return text
-
-    def _first_verified_pdf(self, result: PaperSearchResult):
-        for cand in result.selected or result.candidates:
-            pdf = cand.best_verified_pdf()
-            if pdf is not None:
-                return pdf
-        return None
-
-    def _first_imported_pdf_path(self, summary: SearchStorageImportSummary | None) -> str | None:
-        if summary is None:
-            return None
-        for item in summary.results:
-            if item.imported_pdf and item.object_path:
-                return item.object_path
-        return None
-
-    def _first_existing_path(self, *paths: str | None) -> str | None:
-        for path in paths:
-            if not path:
-                continue
-            candidate = Path(path)
-            if candidate.exists():
-                return str(candidate.resolve())
-            logger.warning("[PaperOS] skip missing file path before sending: %s", path)
-        return None
-
-    def _upload_probe_paths(self) -> PaperOSPaths | None:
-        if not self.cfg.storage.enabled:
-            return None
-        paths = PaperOSPaths.from_config(self.cfg.storage, plugin_name=self.plugin_name)
-        paths.ensure_dirs()
-        return paths
-
-    def _acquisition_tmp_dir(self) -> Path:
-        if self.cfg.storage.enabled:
-            paths = PaperOSPaths.from_config(self.cfg.storage, plugin_name=self.plugin_name)
-            return paths.tmp_dir / "acquisition" / "fulltext"
-        return Path.cwd() / "data" / "paperos" / "tmp" / "acquisition" / "fulltext"
-
-    async def _ensure_storage_context(self) -> PaperOSStorageContext | None:
-        if not self.cfg.storage.enabled:
-            return None
-        if self.storage is None:
-            self.storage = await create_storage_context(self.cfg, plugin_name=self.plugin_name)
-        return self.storage
+    def _workflow_response(self, title: str, result: dict[str, Any]) -> PaperOSCommandResponse:
+        lines = [title]
+        if "query" in result:
+            lines.append(f"- query: {result['query']}")
+        if "status" in result:
+            lines.append(f"- status: {result['status']}")
+        if "import" in result:
+            imported = result["import"]
+            lines.append(f"- imported: {imported.get('imported_count', 0)}")
+            lines.append(f"- pdfs: {imported.get('pdf_count', 0)}")
+        if "items" in result:
+            lines.append(f"- evidence_items: {len(result.get('items') or [])}")
+        if "index" in result:
+            lines.append(f"- index_runs: {len(result.get('index') or [])}")
+        return PaperOSCommandResponse("\n".join(lines))

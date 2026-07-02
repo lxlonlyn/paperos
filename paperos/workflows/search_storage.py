@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from ..search.models import PaperCandidate, PaperSearchResult
+from ..acquisition.models import PaperCandidate, PaperSearchResult
+from ..core.logging import get_logger
 from ..storage.config import StorageConfig
-from ..storage.document import DocumentProcessor
-from ..storage.importer import PaperImportRequest, PaperImportResult, PaperStorageImporter
 from ..storage.interfaces import LocalPaperRepository, ObjectStore
 from ..storage.models import FulltextLocationRecord, PaperRecordDraft
+
+logger = get_logger(__name__)
 
 
 def paper_candidate_to_record(candidate: PaperCandidate) -> PaperRecordDraft:
@@ -78,26 +80,6 @@ class SearchStorageImportResult:
     temporary_pdf_removed: bool = False
     message: str = ""
 
-    @classmethod
-    def from_storage_result(cls, result: PaperImportResult) -> "SearchStorageImportResult":
-        return cls(
-            paper_id=result.paper_id,
-            title=result.title,
-            source=result.source,
-            source_query=result.source_query,
-            object_id=result.object_id,
-            object_storage_key=result.object_storage_key,
-            object_path=result.object_path,
-            job_id=result.job_id,
-            rag_job_id=result.rag_job_id,
-            parser_run_id=result.parser_run_id,
-            imported_pdf=result.imported_pdf,
-            metadata_only=result.metadata_only,
-            temporary_pdf_path=result.source_file_path,
-            temporary_pdf_removed=result.source_file_removed,
-            message=result.message,
-        )
-
 
 @dataclass(frozen=True)
 class SearchStorageImportSummary:
@@ -130,16 +112,12 @@ class SearchStorageImportWorkflow:
         repository: LocalPaperRepository,
         object_store: ObjectStore,
         storage_cfg: StorageConfig | None = None,
-        document_processor: DocumentProcessor | None = None,
+        document_processor=None,
     ):
         self.repository = repository
         self.object_store = object_store
-        self.importer = PaperStorageImporter(
-            repository=repository,
-            object_store=object_store,
-            storage_cfg=storage_cfg,
-            document_processor=document_processor,
-        )
+        self.storage_cfg = storage_cfg or StorageConfig()
+        self.document_processor = document_processor
 
     async def import_search_result(
         self,
@@ -177,17 +155,77 @@ class SearchStorageImportWorkflow:
         cleanup_temporary_pdf: bool = False,
     ) -> SearchStorageImportResult:
         record = paper_candidate_to_record(candidate)
-        result = await self.importer.import_paper(
-            PaperImportRequest(
-                record=record,
-                source_query=source_query,
-                decision=decision,
-                enqueue_parse=enqueue_parse,
-                process_document=process_document,
-                cleanup_source_file=cleanup_temporary_pdf,
-            )
+        paper_id = await self.repository.upsert_paper(
+            record,
+            source_query=source_query,
+            decision=decision,
         )
-        return SearchStorageImportResult.from_storage_result(result)
+
+        verified = _best_verified_pdf_location(record)
+        object_id: str | None = None
+        object_storage_key: str | None = None
+        object_path: str | None = None
+        job_id: str | None = None
+        source_file_path = verified.local_path if verified and verified.local_path else None
+        source_removed = False
+        message = ""
+
+        if verified and verified.local_path:
+            stored = await self.object_store.put_file(
+                Path(verified.local_path),
+                kind="pdf",
+                suffix=".pdf",
+                mime_type=verified.content_type or "application/pdf",
+            )
+            object_id = await self.repository.register_object(stored)
+            object_storage_key = stored.storage_key
+            object_path = str(stored.path)
+            await self.repository.attach_object_to_current_version(
+                paper_id=paper_id,
+                object_id=object_id,
+                role="pdf",
+            )
+            await self.repository.attach_object_to_fulltext_location(
+                paper_id=paper_id,
+                url=verified.url,
+                object_id=object_id,
+            )
+            if enqueue_parse:
+                job_id = await self.repository.enqueue_job(
+                    "storage_parse_pdf",
+                    dedupe_key=f"storage_parse_pdf:{object_id}",
+                    paper_id=paper_id,
+                    object_id=object_id,
+                    payload={"source_query": source_query},
+                )
+            if cleanup_temporary_pdf:
+                source_removed = _remove_source_file(verified.local_path)
+            message = "PDF archived"
+        else:
+            message = "metadata imported; no verified PDF available"
+
+        logger.debug(
+            "[PaperOS][SearchStorageImportWorkflow] imported paper=%s object=%s job=%s title=%s",
+            paper_id,
+            object_id,
+            job_id,
+            record.title,
+        )
+        return SearchStorageImportResult(
+            paper_id=paper_id,
+            title=record.title,
+            source=record.source,
+            source_query=source_query,
+            object_id=object_id,
+            object_storage_key=object_storage_key,
+            object_path=object_path,
+            job_id=job_id,
+            imported_pdf=object_id is not None,
+            metadata_only=object_id is None,
+            temporary_pdf_path=source_file_path,
+            temporary_pdf_removed=source_removed,
+            message=message,
+        )
 
     def _candidates_to_import(
         self,
@@ -200,3 +238,34 @@ class SearchStorageImportWorkflow:
         if selection == "all_candidates":
             return list(result.candidates)
         raise ValueError(f"unsupported search import selection: {selection!r}")
+
+
+def _best_verified_pdf_location(record: PaperRecordDraft) -> FulltextLocationRecord | None:
+    candidates = [
+        loc
+        for loc in record.fulltext_locations
+        if loc.status == "verified_pdf" and loc.local_path
+    ]
+    if not candidates:
+        return None
+
+    def key(loc: FulltextLocationRecord) -> tuple[float, int, int, int]:
+        return (
+            loc.confidence or 0.0,
+            1 if loc.page_count else 0,
+            1 if loc.sha256 else 0,
+            int(loc.size_bytes or 0),
+        )
+
+    return max(candidates, key=key)
+
+
+def _remove_source_file(path: str) -> bool:
+    try:
+        target = Path(path)
+        if target.exists():
+            target.unlink()
+            return True
+    except OSError as exc:
+        logger.warning("[PaperOS] failed to remove imported temporary PDF %s: %r", path, exc)
+    return False

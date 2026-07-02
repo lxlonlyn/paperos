@@ -4,8 +4,7 @@ from dataclasses import replace
 from typing import Any
 
 from ..core.ports import GraphStore
-from ..rag.models import RetrievedChunk
-from ..rag.retrieval import retrieved_chunk_from_record
+from .models import RetrievedChunk, retrieved_chunk_from_record
 
 
 class GraphRetriever:
@@ -44,4 +43,3 @@ class GraphRetriever:
             metadata["retrieval_sources"] = sorted(set(metadata.get("retrieval_sources", [])) | {"graph"})
             expanded.append(replace(chunk, metadata=metadata))
         return expanded
-

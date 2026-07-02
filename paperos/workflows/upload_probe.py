@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..storage.config import StorageConfig
-from ..storage.document import DocumentProcessor
-from ..storage.document.tei_header import parse_tei_header_metadata
+from ..document import DocumentProcessor
+from ..document.tei_header import parse_tei_header_metadata
 
 
 @dataclass(frozen=True)

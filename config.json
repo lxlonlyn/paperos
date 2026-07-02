@@ -1,0 +1,72 @@
+{
+  "output_path": "data",
+  "runtime": {
+    "mode": "standalone",
+    "debug": false
+  },
+  "providers": {
+    "llm": {
+      "default": "",
+      "query_analyzer": "",
+      "wiki_compiler": ""
+    },
+    "embedding": {
+      "default": "",
+      "batch_size": 16
+    }
+  },
+  "acquisition": {
+    "enabled": true,
+    "tmp_subdir": "tmp/acquisition/fulltext",
+    "cleanup_verified_tmp_after_import": false,
+    "max_pdf_size_mb": 100,
+    "download_timeout_seconds": 60
+  },
+  "document": {
+    "grobid_base_url": "http://localhost:8070",
+    "grobid_timeout_seconds": 120
+  },
+  "storage": {
+    "enabled": true,
+    "auto_init": true,
+    "sqlite_timeout_seconds": 30,
+    "sqlite_busy_timeout_ms": 5000,
+    "sqlite_journal_mode": "WAL",
+    "sqlite_synchronous": "NORMAL"
+  },
+  "indexes": {
+    "fts": {
+      "enabled": true
+    },
+    "vector": {
+      "enabled": true,
+      "backend": "lancedb",
+      "table_name": "chunk_embeddings"
+    },
+    "graph": {
+      "enabled": true,
+      "backend": "memory",
+      "neo4j": {
+        "uri": "bolt://localhost:7687",
+        "username": "neo4j",
+        "password_env": "NEO4J_PASSWORD",
+        "database": "neo4j",
+        "ensure_schema": true
+      }
+    }
+  },
+  "retrieval": {
+    "hybrid": true,
+    "graph_expand": true,
+    "default_limit": 8
+  },
+  "wiki": {
+    "enabled": false,
+    "root_dir": "wiki",
+    "evidence_required": true
+  },
+  "workflows": {
+    "persist_state": true,
+    "emit_progress_events": true
+  }
+}

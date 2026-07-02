@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..search.models import PaperSearchResult, SearchContext
+from ..acquisition.models import PaperSearchResult, SearchContext
 from .search_storage import (
     SearchStorageImportResult,
     SearchStorageImportSummary,

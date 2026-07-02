@@ -66,6 +66,7 @@ class WorkflowRegistry:
             storage=self.runtime.storage,
             state=self.runtime.state,
             progress_sink=self.runtime.progress_sink or NullProgressSink(),
+            acquisition=getattr(self.runtime, "acquisition", None),
         )
         try:
             result = await self._workflows[name](ctx, params)
@@ -91,4 +92,3 @@ class WorkflowRegistry:
             payload=result,
         )
         return result
-

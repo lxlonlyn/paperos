@@ -25,6 +25,7 @@ class WorkflowContext:
     storage: PaperOSStorageContext | None
     state: WorkflowStateRepository
     progress_sink: ProgressSink
+    acquisition: object | None = None
     _stage_order: int = 0
     _current_stage_id: str | None = None
 
@@ -109,4 +110,3 @@ class WorkflowContext:
                 payload=payload or {},
             )
         )
-

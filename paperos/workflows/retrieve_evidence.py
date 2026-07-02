@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..rag.models import RagFilters
-from ..rag.service import RagService
+from ..retrieval.models import RetrievalFilters
+from ..retrieval.service import RetrievalService
 from ..retrieval.graph_retrieval import GraphRetriever
 from .base import WorkflowContext
 
@@ -14,12 +14,22 @@ async def retrieve_evidence_workflow(ctx: WorkflowContext, params: dict[str, Any
 
     query = str(params.get("query", "") or "")
     limit = int(params.get("limit", 8) or 8)
-    filters = RagFilters(paper_id=params.get("paper_id"), limit=limit)
+    filters = RetrievalFilters(paper_id=params.get("paper_id"), limit=limit)
     use_graph = bool(params.get("use_graph", True))
 
     async with ctx.stage("fts_retrieve", "FTS retrieve", input={"query": query, "limit": limit}):
-        rag = RagService(repository=ctx.storage.repository, vector_index=ctx.storage.vector_index)
-        chunks = await rag.retrieve_local(query, filters=filters)
+        embedding_provider = None
+        if bool(params.get("use_vector", True)):
+            try:
+                embedding_provider = ctx.providers.embedding()
+            except KeyError:
+                embedding_provider = None
+        retrieval = RetrievalService(
+            repository=ctx.storage.repository,
+            vector_index=ctx.storage.vector_index,
+            embedding_provider=embedding_provider,
+        )
+        chunks = await retrieval.retrieve_local(query, filters=filters)
         await ctx.progress(f"retrieved {len(chunks)} seed chunks", current=len(chunks), total=limit)
 
     if use_graph:
@@ -30,7 +40,7 @@ async def retrieve_evidence_workflow(ctx: WorkflowContext, params: dict[str, Any
             await ctx.progress(f"graph expanded to {len(chunks)} chunks", current=len(chunks))
 
     async with ctx.stage("build_evidence_pack", "Build evidence pack"):
-        pack = await rag.build_evidence_pack(query, chunks[:limit], filters=filters)
+        pack = await retrieval.build_evidence_pack(query, chunks[:limit], filters=filters)
         await ctx.progress(f"built evidence pack with {len(pack.items)} items", current=len(pack.items), total=limit)
 
     return {
@@ -48,4 +58,3 @@ async def retrieve_evidence_workflow(ctx: WorkflowContext, params: dict[str, Any
             for item in pack.items
         ],
     }
-
